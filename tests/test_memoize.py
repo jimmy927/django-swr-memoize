@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import threading
+from typing import Any
 
 import pytest
 from conftest import Clock, join_refreshes
 
-from swr_memoize import delete_memoized, memoize
+from swr_memoize import REFRESH_THREAD_NAME, Memoizer, delete_memoized, memoize
 
 
 class Counter:
@@ -294,4 +295,117 @@ def test_wait_on_miss_waits_and_fills_the_same_cache() -> None:
 
     assert f.wait_on_miss(7) == 1  # type: ignore[attr-defined]
     assert f(7) == 1
+    assert body.calls == 1
+
+
+class WriteSpy:
+    """Records which thread makes each cache write on a Memoizer."""
+
+    def __init__(self, memoizer: Memoizer) -> None:
+        self.writes: list[tuple[str, str]] = []
+        for name in ("add", "set", "delete", "set_many"):
+            self._wrap(memoizer, name)
+
+    def _wrap(self, memoizer: Memoizer, name: str) -> None:
+        original = getattr(memoizer, name)
+
+        def spy(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            self.writes.append((name, threading.current_thread().name))
+            return original(*args, **kwargs)
+
+        setattr(memoizer, name, spy)
+
+    def names(self, since: int = 0) -> list[tuple[str, str]]:
+        return self.writes[since:]
+
+
+def test_the_callers_thread_makes_no_cache_write_on_a_stale_hit(clock: Clock) -> None:
+    memoizer = Memoizer()
+    body = Counter()
+
+    @memoizer.memoize(timeout=100)
+    def f() -> int:
+        return body()
+
+    f()
+    clock.advance(60)
+    spy = WriteSpy(memoizer)
+
+    assert f() == 1
+    join_refreshes()
+
+    assert spy.writes  # the refresh did write: lock, value, lock removal
+    assert {thread for _, thread in spy.writes} == {REFRESH_THREAD_NAME}
+    assert f() == 2
+
+
+def test_the_callers_thread_makes_no_cache_write_on_an_on_miss_miss() -> None:
+    memoizer = Memoizer()
+    body = Counter()
+
+    @memoizer.memoize(timeout=100, on_miss=None)
+    def f() -> int:
+        return body()
+
+    # warm the version keys, which the caller's thread legitimately writes
+    memoizer._memoize_version(f.uncached)  # type: ignore[attr-defined]
+    spy = WriteSpy(memoizer)
+
+    assert f() is None
+    join_refreshes()
+
+    assert spy.writes
+    assert {thread for _, thread in spy.writes} == {REFRESH_THREAD_NAME}
+    assert f() == 1
+
+
+def test_two_concurrent_stale_reads_compute_once(clock: Clock) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    body = Counter()
+
+    @memoize(timeout=100)
+    def f() -> int:
+        n = body()
+        if n > 1:
+            started.set()
+            release.wait(timeout=5)
+        return n
+
+    f()
+    clock.advance(60)
+    results: list[int] = []
+    readers = [threading.Thread(target=lambda: results.append(f())) for _ in range(2)]
+    for reader in readers:
+        reader.start()
+    for reader in readers:
+        reader.join(timeout=5)
+    started.wait(timeout=5)
+    release.set()
+    join_refreshes()
+
+    assert results == [1, 1]
+    assert body.calls == 2
+
+
+def test_a_thread_that_loses_the_lock_leaves_the_winners_lock_in_place(
+    clock: Clock,
+) -> None:
+    memoizer = Memoizer()
+    body = Counter()
+
+    @memoizer.memoize(timeout=100)
+    def f() -> int:
+        return body()
+
+    f()
+    cache_key = f.make_cache_key(f.uncached)  # type: ignore[attr-defined]
+    lock_key = memoizer._refresh_lock_key(cache_key)
+    assert memoizer.add(lock_key, True, timeout=300)  # another process won
+    clock.advance(60)
+
+    assert f() == 1
+    join_refreshes()
+
+    assert memoizer.cache.get(lock_key) is True
     assert body.calls == 1

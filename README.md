@@ -134,7 +134,10 @@ would be wrong, for example in a background job that acts on the value.
 
 - **One at a time per key, across processes.** A lock taken with `cache.add`
   means only one process refreshes a key at once, so 40 gunicorn workers still
-  make one refresh.
+  make one refresh. The background thread takes the lock, not the caller: a
+  caller that finds a stale value only reads the cache and makes no cache write
+  (on a database cache, an `add` is three queries). A thread that loses the lock
+  exits and leaves it in place.
 - **Refreshes are threads, not tasks.** If a process dies mid-refresh, the stale
   value keeps being served, and the lock expires after
   `Memoizer(refresh_lock_timeout=300)` seconds.

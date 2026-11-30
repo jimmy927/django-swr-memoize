@@ -6,8 +6,9 @@ The API matches django-memoize (``memoize``, ``delete_memoized``,
 
 - younger than ``fresh_for``: served from the cache.
 - older than ``fresh_for`` but younger than ``max_age``: served from the cache
-  at once, and recomputed in a background thread for the next caller. Only one
-  process refreshes a key at a time (a lock taken with ``cache.add``).
+  at once, and recomputed in a background thread for the next caller. The
+  caller only reads the cache; the thread takes the lock (``cache.add``) so
+  that only one process refreshes a key at a time.
 - older than ``max_age``, or never computed: computed now, and the caller waits.
 
 ``timeout`` keeps its django-memoize meaning — no value is ever served older
@@ -33,7 +34,7 @@ from django.core.cache.backends.base import DEFAULT_TIMEOUT, BaseCache
 from django.db import connections
 from django.utils.encoding import force_bytes
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 logger = logging.getLogger(__name__)
 
@@ -280,27 +281,36 @@ class Memoizer:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> None:
-        """Compute ``cache_key`` in a background thread, unless another process already is."""
+        """Compute ``cache_key`` in a background thread, unless another process already is.
+
+        The caller's thread only starts the thread and makes no cache write. The
+        refresh lock (``cache.add``) is taken inside the thread: on a database
+        cache it is a COUNT, a SELECT and an INSERT, which a request would
+        otherwise pay for each stale key. A thread that loses the lock returns
+        without touching it.
+        """
         lock_key = self._refresh_lock_key(cache_key)
-        if not self.add(lock_key, True, timeout=self.refresh_lock_timeout):
-            return
 
         def refresh() -> None:
             try:
-                rv = f(*args, **kwargs)
-                self.set(
-                    cache_key,
-                    (time.time(), rv),
-                    timeout=decorated_function.cache_timeout,  # type: ignore[attr-defined]
-                )
-            except Exception:
-                # A stale value stays served until max_age, a miss keeps
-                # returning on_miss; the next such call retries.
-                logger.exception(
-                    f"swr_memoize: background refresh of {f.__qualname__} failed"
-                )
+                if not self.add(lock_key, True, timeout=self.refresh_lock_timeout):
+                    return  # another refresh holds the lock; leave it alone
+                try:
+                    rv = f(*args, **kwargs)
+                    self.set(
+                        cache_key,
+                        (time.time(), rv),
+                        timeout=decorated_function.cache_timeout,  # type: ignore[attr-defined]
+                    )
+                except Exception:
+                    # A stale value stays served until max_age, a miss keeps
+                    # returning on_miss; the next such call retries.
+                    logger.exception(
+                        f"swr_memoize: background refresh of {f.__qualname__} failed"
+                    )
+                finally:
+                    self.delete(lock_key)
             finally:
-                self.delete(lock_key)
                 # Django opens one connection per thread and only closes the
                 # request thread's; without this each refresh leaks one.
                 connections.close_all()
