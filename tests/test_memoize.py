@@ -42,6 +42,26 @@ def test_arguments_key_the_cache_however_they_are_passed() -> None:
     assert f(2) == (2, 2, 2)
 
 
+def lock_attempts(memoizer: Memoizer, n: int) -> threading.Event:
+    """An Event set once ``n`` refresh threads have tried to take a lock."""
+    reached = threading.Event()
+    original = memoizer.add
+    count = 0
+    guard = threading.Lock()
+
+    def counting_add(*args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
+        nonlocal count
+        won = original(*args, **kwargs)
+        with guard:
+            count += 1
+            if count >= n:
+                reached.set()
+        return won
+
+    memoizer.add = counting_add  # type: ignore[method-assign]
+    return reached
+
+
 def test_a_stale_value_is_served_at_once_and_refreshed_in_the_background(
     clock: Clock,
 ) -> None:
@@ -75,11 +95,12 @@ def test_a_value_older_than_max_age_is_never_served(clock: Clock) -> None:
 def test_only_one_refresh_runs_however_many_callers_find_the_value_stale(
     clock: Clock,
 ) -> None:
+    memoizer = Memoizer()
     started = threading.Event()
     release = threading.Event()
     body = Counter()
 
-    @memoize(timeout=100)
+    @memoizer.memoize(timeout=100)
     def f() -> int:
         n = body()
         if n > 1:
@@ -89,9 +110,11 @@ def test_only_one_refresh_runs_however_many_callers_find_the_value_stale(
 
     f()
     clock.advance(60)
+    attempts = lock_attempts(memoizer, 10)
     for _ in range(10):
         assert f() == 1
     started.wait(timeout=5)
+    attempts.wait(timeout=5)  # every thread has tried the lock; the winner holds it
     release.set()
     join_refreshes()
 
@@ -360,11 +383,12 @@ def test_the_callers_thread_makes_no_cache_write_on_an_on_miss_miss() -> None:
 
 
 def test_two_concurrent_stale_reads_compute_once(clock: Clock) -> None:
+    memoizer = Memoizer()
     started = threading.Event()
     release = threading.Event()
     body = Counter()
 
-    @memoize(timeout=100)
+    @memoizer.memoize(timeout=100)
     def f() -> int:
         n = body()
         if n > 1:
@@ -374,6 +398,7 @@ def test_two_concurrent_stale_reads_compute_once(clock: Clock) -> None:
 
     f()
     clock.advance(60)
+    attempts = lock_attempts(memoizer, 2)
     results: list[int] = []
     readers = [threading.Thread(target=lambda: results.append(f())) for _ in range(2)]
     for reader in readers:
@@ -381,6 +406,7 @@ def test_two_concurrent_stale_reads_compute_once(clock: Clock) -> None:
     for reader in readers:
         reader.join(timeout=5)
     started.wait(timeout=5)
+    attempts.wait(timeout=5)  # both refresh threads have tried the lock
     release.set()
     join_refreshes()
 
